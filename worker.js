@@ -1,111 +1,135 @@
-const amqp = require('amqplib');
+const { Kafka } = require('kafkajs');
 const mongoose = require('mongoose');
 require('dotenv').config();
 
-// --- 1. REGISTRASI MODEL (WAJIB) ---
-// Mengimpor semua model agar Mongoose mengenali skemanya saat proses save/find
+// --- 1. REGISTRASI MODEL ---
 const Inventory = require('./models/Model-Inventory');
 const TransactionHistory = require('./models/Model-Transaction');
-const Menu = require('./models/Model-Menu'); 
+const Menu = require('./models/Model-Menu');
 
-// --- 2. KONFIGURASI RABBITMQ (Update sesuai Java Config) ---
-const RABBITMQ_URL = process.env.RABBITMQ_URL || 'amqp://localhost';
-const EXCHANGE_NAME = 'exchange_utama'; 
-const EXCHANGE_TYPE = 'topic'; // Tetap 'topic' sesuai pengecekan server sebelumnya
-const QUEUE_NAME = 'inventory_logs'; // Sesuai QUEUE_LOG
-const ROUTING_KEY = 'routing_log';   // Sesuai ROUTING_KEY_LOG
+// --- 2. KONFIGURASI KAFKA ---
+const KAFKA_BROKERS = (process.env.KAFKA_BROKERS || 'localhost:9092').split(',');
+const KAFKA_TOPIC   = process.env.KAFKA_TOPIC   || 'transaksi-order';
+const KAFKA_GROUP   = process.env.KAFKA_GROUP   || 'marioshop-worker';
 
-async function startSubscriber() {
-    try {
-        // Koneksi MongoDB
-        await mongoose.connect(process.env.MONGODB_URI);
-        console.log('[Worker Log]: Worker connected to MongoDB...');
+const kafka = new Kafka({
+    clientId: 'marioshop-worker',
+    brokers: KAFKA_BROKERS,
+    retry: {
+        initialRetryTime: 300,
+        retries: 8,
+    },
+});
 
-        const connection = await amqp.connect(RABBITMQ_URL);
-        const channel = await connection.createChannel();
+const consumer = kafka.consumer({ groupId: KAFKA_GROUP });
 
-        // Assert Exchange & Queue
-        await channel.assertExchange(EXCHANGE_NAME, EXCHANGE_TYPE, { durable: true });
-        const q = await channel.assertQueue(QUEUE_NAME, { durable: true });
-        
-        // Binding ke Routing Key 'routing_log'
-        await channel.bindQueue(q.queue, EXCHANGE_NAME, ROUTING_KEY);
+// --- 3. PROSES PESAN ---
+async function processTransaksi(transaksi) {
+    const { kodeTransaksi, daftarItem } = transaksi;
+    console.log(`[Worker] Memproses transaksi: ${kodeTransaksi}`);
 
-        channel.prefetch(1);
-        console.log(`[Worker Log]: Menunggu pesan di Queue: ${QUEUE_NAME} (Key: ${ROUTING_KEY})`);
+    for (const item of daftarItem) {
+        const inventory = await Inventory.findOne({ idItem: item.idItem });
 
-        channel.consume(q.queue, async (msg) => {
-            if (msg !== null) {
-                const transaksi = JSON.parse(msg.content.toString());
-                const { kodeTransaksi, daftarItem } = transaksi;
+        if (!inventory) {
+            console.error(`[Worker] Item ${item.idItem} tidak ditemukan di Inventory.`);
+            continue;
+        }
 
-                console.log(`[x] Memproses Transaksi Log: ${kodeTransaksi}`);
+        let jumlahDibutuhkan = item.jumlah;
+        let totalHPPUntukItemIni = 0;
 
-                try {
-                    // Proses Update Inventory (Logika FIFO)
-                    for (const item of daftarItem) {
-                        const inventory = await Inventory.findOne({ idItem: item.idItem });
-                        
-                        if (!inventory) {
-                            console.error(` [!] Item ${item.idItem} tidak ditemukan.`);
-                            continue;
-                        }
+        // FIFO: ambil dari mutasi masuk yang masih ada sisa stok, urut dari terlama
+        let mutasiMasuk = inventory.mutasi
+            .filter(m => m.jenisMutasi.toLowerCase().includes('masuk') && m.jumlahSisa > 0)
+            .sort((a, b) => a.tanggal - b.tanggal);
 
-                        let jumlahDibutuhkan = item.jumlah;
-                        let totalHPPUntukItemIni = 0;
+        for (let m of mutasiMasuk) {
+            if (jumlahDibutuhkan <= 0) break;
+            const diambil = Math.min(m.jumlahSisa, jumlahDibutuhkan);
+            totalHPPUntukItemIni += diambil * m.HPPItem;
+            m.jumlahSisa -= diambil;
+            jumlahDibutuhkan -= diambil;
+        }
 
-                        // Filter mutasi "Masuk" yang masih memiliki sisa stok (FIFO)
-                        let mutasiMasuk = inventory.mutasi.filter(m => 
-                            m.jenisMutasi.toLowerCase().includes('masuk') && (m.jumlahSisa > 0)
-                        ).sort((a, b) => a.tanggal - b.tanggal);
+        const stokBaru = Number(inventory.stockTotal) - item.jumlah;
+        inventory.stockTotal = stokBaru;
 
-                        for (let m of mutasiMasuk) {
-                            if (jumlahDibutuhkan <= 0) break;
-                            let diambil = Math.min(m.jumlahSisa, jumlahDibutuhkan);
-                            totalHPPUntukItemIni += (diambil * m.HPPItem);
-                            m.jumlahSisa -= diambil;
-                            jumlahDibutuhkan -= diambil;
-                        }
-
-                        let stokBaru = Number(inventory.stockTotal) - item.jumlah;
-                        inventory.stockTotal = stokBaru.toString();
-
-                        inventory.mutasi.push({
-                            tanggal: new Date(),
-                            jenisMutasi: `Penjualan via ${ROUTING_KEY} (${kodeTransaksi})`,
-                            jumlahItem: item.jumlah,
-                            HPPItem: totalHPPUntukItemIni / item.jumlah,
-                            stockAfterUpdate: stokBaru
-                        });
-
-                        await inventory.save(); 
-                    }
-
-                    // Simpan Histori Transaksi (Gunakan findOneAndUpdate agar Idem-poten)
-                    await TransactionHistory.findOneAndUpdate(
-                        { kodeTransaksi: kodeTransaksi },
-                        { 
-                            daftarItem: daftarItem,
-                            tanggalProses: new Date(),
-                            status: 'Processed'
-                        },
-                        { upsert: true, new: true }
-                    );
-
-                    console.log(` [v] Transaksi ${kodeTransaksi} Berhasil Diarsipkan.`);
-                    channel.ack(msg);
-
-                } catch (err) {
-                    console.error(' [Worker Error]:', err.message);
-                    // Jika error, kembalikan ke antrian (requeue: true)
-                    channel.nack(msg, false, true); 
-                }
-            }
+        inventory.mutasi.push({
+            tanggal: new Date(),
+            jenisMutasi: `Penjualan FIFO (${kodeTransaksi})`,
+            jumlahItem: item.jumlah,
+            jumlahSisa: 0,
+            HPPItem: item.jumlah > 0 ? totalHPPUntukItemIni / item.jumlah : 0,
+            stockAfterUpdate: stokBaru,
         });
 
-    } catch (error) {
-        console.error('[Worker Fatal Error]:', error);
+        await inventory.save();
     }
+
+    // Simpan ke riwayat transaksi (idempoten dengan upsert)
+    await TransactionHistory.findOneAndUpdate(
+        { kodeTransaksi },
+        {
+            daftarItem,
+            tanggalProses: new Date(),
+            status: 'Processed',
+        },
+        { upsert: true, new: true }
+    );
+
+    console.log(`[Worker] Transaksi ${kodeTransaksi} berhasil diarsipkan.`);
 }
 
-startSubscriber();
+// --- 4. START CONSUMER ---
+async function startWorker() {
+    await mongoose.connect(process.env.MONGODB_URI);
+    console.log('[Worker] Terhubung ke MongoDB.');
+
+    await consumer.connect();
+    console.log('[Worker] Terhubung ke Kafka.');
+
+    await consumer.subscribe({ topic: KAFKA_TOPIC, fromBeginning: false });
+    console.log(`[Worker] Subscribe ke topic "${KAFKA_TOPIC}", group "${KAFKA_GROUP}".`);
+
+    await consumer.run({
+        eachMessage: async ({ topic, partition, message }) => {
+            let transaksi;
+            try {
+                transaksi = JSON.parse(message.value.toString());
+            } catch (parseErr) {
+                console.error('[Worker] Gagal parse pesan Kafka:', parseErr.message);
+                return; // skip pesan rusak, jangan crash consumer
+            }
+
+            try {
+                await processTransaksi(transaksi);
+            } catch (err) {
+                console.error(`[Worker] Error memproses ${transaksi?.kodeTransaksi}:`, err.message);
+                // Kafka tidak punya built-in nack seperti RabbitMQ.
+                // Untuk produksi, kirim ke Dead Letter Topic (DLT) di sini.
+            }
+        },
+    });
+}
+
+// --- 5. GRACEFUL SHUTDOWN ---
+const shutdown = async (signal) => {
+    console.log(`\n[Worker] Menerima ${signal}, menutup koneksi...`);
+    try {
+        await consumer.disconnect();
+        await mongoose.disconnect();
+        console.log('[Worker] Koneksi ditutup dengan bersih.');
+    } catch (err) {
+        console.error('[Worker] Error saat shutdown:', err.message);
+    }
+    process.exit(0);
+};
+
+process.on('SIGINT',  () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+startWorker().catch(err => {
+    console.error('[Worker Fatal Error]:', err);
+    process.exit(1);
+});
